@@ -37,6 +37,9 @@ import resnet
 import util_fns
 from rcnn import faster_rcnn_noresize, mask_rcnn_noresize, ssd_noresize, retinanet_noresize, ssd
 
+# Mamba import
+from mamba_ssm import Mamba
+
 
 
 #####################
@@ -885,6 +888,142 @@ class TileToTileImage_SpatialViT(nn.Module):
         
         return tile_outputs, image_outputs
     
+class MambaResidualBlock(nn.Module):
+    """Residual Mamba block for tile-token sequences."""
+
+    def __init__(self, d_model=516, d_state=16, d_conv=4, expand=2):
+        super().__init__()
+
+        if Mamba is None:
+            raise ImportError(
+                "mamba-ssm is not installed. Install it with: "
+                "pip install mamba-ssm --no-build-isolation"
+            )
+
+        self.norm = nn.LayerNorm(d_model)
+        self.mamba = Mamba(
+            d_model=d_model,
+            d_state=d_state,
+            d_conv=d_conv,
+            expand=expand,
+        )
+
+    def forward(self, x):
+        return x + self.mamba(self.norm(x))
+
+
+class TileToTileImage_Mamba(nn.Module):
+    """
+    Mamba-based spatial module operating on tile embeddings.
+
+    This module replaces TileToTileImage_SpatialViT while keeping the same
+    input/output interface.
+
+    Input:
+        tile_embeddings: [batch_size, num_tiles, series_length, tile_embedding_size]
+
+    Output:
+        tile_outputs:  [batch_size, num_tiles, series_length]
+        image_outputs: [batch_size, series_length]
+    """
+
+    def __init__(
+        self,
+        num_tiles_height=5,
+        num_tiles_width=9,
+        tile_embedding_size=960,
+        mamba_dim=516,
+        mamba_layers=2,
+        mamba_d_state=16,
+        mamba_d_conv=4,
+        mamba_expand=2,
+        **kwargs
+    ):
+        print('- TileToTileImage_Mamba')
+        super().__init__()
+
+        self.num_tiles_height = num_tiles_height
+        self.num_tiles_width = num_tiles_width
+        self.num_tiles = num_tiles_height * num_tiles_width
+        self.mamba_dim = mamba_dim
+
+        # Project tile embeddings to the Mamba hidden dimension.
+        self.fc1 = nn.Linear(
+            in_features=tile_embedding_size,
+            out_features=mamba_dim
+        )
+        self.fc1, = util_fns.init_weights_Xavier(self.fc1)
+
+        # CLS token used to produce the image-level prediction.
+        self.cls_token = nn.Parameter(torch.zeros(1, 1, mamba_dim))
+
+        # Positional embedding for CLS token + tile tokens.
+        self.pos_embed = nn.Parameter(
+            torch.zeros(1, self.num_tiles + 1, mamba_dim)
+        )
+
+        self.mamba_blocks = nn.ModuleList([
+            MambaResidualBlock(
+                d_model=mamba_dim,
+                d_state=mamba_d_state,
+                d_conv=mamba_d_conv,
+                expand=mamba_expand,
+            )
+            for _ in range(mamba_layers)
+        ])
+
+        self.norm = nn.LayerNorm(mamba_dim)
+
+        # Same output head used by the ViT version.
+        self.embeddings_to_output = TileEmbeddingsToOutput(mamba_dim)
+
+    def forward(self, tile_embeddings, **kwargs):
+        tile_embeddings = tile_embeddings.float()
+
+        batch_size, num_tiles, series_length, tile_embedding_size = tile_embeddings.size()
+
+        # [B, N, T, 960] -> [B, N, T, 516]
+        x = F.relu(self.fc1(tile_embeddings))
+
+        # Mamba expects [batch, sequence_length, dim].
+        # We process each time step as a sequence of spatial tile tokens.
+        # [B, N, T, D] -> [B, T, N, D] -> [B*T, N, D]
+        x = x.permute(0, 2, 1, 3).contiguous()
+        x = x.view(batch_size * series_length, num_tiles, self.mamba_dim)
+
+        # Add CLS token.
+        cls_tokens = self.cls_token.expand(batch_size * series_length, -1, -1)
+        x = torch.cat((cls_tokens, x), dim=1)
+
+        # Add positional information.
+        x = x + self.pos_embed[:, :num_tiles + 1, :]
+
+        # Mamba spatial encoding.
+        for block in self.mamba_blocks:
+            x = block(x)
+
+        x = self.norm(x)
+
+        # [B*T, N+1, D] -> [B, T, N+1, D] -> [B, N+1, T, D]
+        x = x.view(batch_size, series_length, num_tiles + 1, self.mamba_dim)
+        x = x.permute(0, 2, 1, 3).contiguous()
+
+        # Convert CLS + tile embeddings to logits.
+        tile_outputs, embeddings = self.embeddings_to_output(
+            x,
+            batch_size,
+            num_tiles + 1,
+            series_length
+        )
+
+        # CLS token output = image-level prediction.
+        image_outputs = tile_outputs[:, 0]
+
+        # Remaining tokens = tile-level predictions.
+        tile_outputs = tile_outputs[:, 1:]
+
+        return tile_outputs, image_outputs
+
 class TileToTileImage_ViViT(nn.Module):
     """Description: Video Vision Transformer operating on tiles to produce tile predictions"""
     
