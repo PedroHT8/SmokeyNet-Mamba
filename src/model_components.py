@@ -889,14 +889,20 @@ class TileToTileImage_SpatialViT(nn.Module):
         return tile_outputs, image_outputs
     
 class MambaResidualBlock(nn.Module):
-    """Residual Mamba block for tile-token sequences."""
+    """
+    Thin wrapper around the official mamba_ssm.Mamba block.
+
+    The Mamba core is not reimplemented here. This block only adds the
+    standard normalization and residual connection needed to integrate it
+    inside SmokeyNet.
+    """
 
     def __init__(self, d_model=516, d_state=16, d_conv=4, expand=2):
         super().__init__()
 
         if Mamba is None:
             raise ImportError(
-                "mamba-ssm is not installed. Install it with: "
+                "mamba-ssm is not installed. Install it in Colab with: "
                 "pip install mamba-ssm --no-build-isolation"
             )
 
@@ -914,10 +920,10 @@ class MambaResidualBlock(nn.Module):
 
 class TileToTileImage_Mamba(nn.Module):
     """
-    Mamba-based spatial module operating on tile embeddings.
+    SmokeyNet spatial module based on the official Mamba block.
 
-    This module replaces TileToTileImage_SpatialViT while keeping the same
-    input/output interface.
+    This module replaces TileToTileImage_SpatialViT while preserving the
+    same input/output interface expected by MainModel.
 
     Input:
         tile_embeddings: [batch_size, num_tiles, series_length, tile_embedding_size]
@@ -947,21 +953,24 @@ class TileToTileImage_Mamba(nn.Module):
         self.num_tiles = num_tiles_height * num_tiles_width
         self.mamba_dim = mamba_dim
 
-        # Project tile embeddings to the Mamba hidden dimension.
+        # Match the dimensionality used by the original SpatialViT hidden size.
         self.fc1 = nn.Linear(
             in_features=tile_embedding_size,
             out_features=mamba_dim
         )
         self.fc1, = util_fns.init_weights_Xavier(self.fc1)
 
-        # CLS token used to produce the image-level prediction.
+        # CLS token used to obtain an image-level prediction.
+        # This follows the same role as the CLS token in the original ViT block.
         self.cls_token = nn.Parameter(torch.zeros(1, 1, mamba_dim))
 
-        # Positional embedding for CLS token + tile tokens.
+        # Learnable positional embeddings for CLS + tile tokens.
+        # Required because visual tile order is position-sensitive.
         self.pos_embed = nn.Parameter(
             torch.zeros(1, self.num_tiles + 1, mamba_dim)
         )
 
+        # Stack of official Mamba blocks.
         self.mamba_blocks = nn.ModuleList([
             MambaResidualBlock(
                 d_model=mamba_dim,
@@ -974,7 +983,7 @@ class TileToTileImage_Mamba(nn.Module):
 
         self.norm = nn.LayerNorm(mamba_dim)
 
-        # Same output head used by the ViT version.
+        # Same output head style used by the original SmokeyNet components.
         self.embeddings_to_output = TileEmbeddingsToOutput(mamba_dim)
 
     def forward(self, tile_embeddings, **kwargs):
@@ -983,12 +992,12 @@ class TileToTileImage_Mamba(nn.Module):
         batch_size, num_tiles, series_length, tile_embedding_size = tile_embeddings.size()
 
         # [B, N, T, 960] -> [B, N, T, 516]
-        x = F.relu(self.fc1(tile_embeddings))
+        tile_embeddings = F.relu(self.fc1(tile_embeddings))
 
         # Mamba expects [batch, sequence_length, dim].
-        # We process each time step as a sequence of spatial tile tokens.
+        # We process every time step as a spatial sequence of tile tokens.
         # [B, N, T, D] -> [B, T, N, D] -> [B*T, N, D]
-        x = x.permute(0, 2, 1, 3).contiguous()
+        x = tile_embeddings.permute(0, 2, 1, 3).contiguous()
         x = x.view(batch_size * series_length, num_tiles, self.mamba_dim)
 
         # Add CLS token.
@@ -998,7 +1007,7 @@ class TileToTileImage_Mamba(nn.Module):
         # Add positional information.
         x = x + self.pos_embed[:, :num_tiles + 1, :]
 
-        # Mamba spatial encoding.
+        # Official Mamba blocks.
         for block in self.mamba_blocks:
             x = block(x)
 
@@ -1016,10 +1025,10 @@ class TileToTileImage_Mamba(nn.Module):
             series_length
         )
 
-        # CLS token output = image-level prediction.
+        # CLS output = image-level prediction.
         image_outputs = tile_outputs[:, 0]
 
-        # Remaining tokens = tile-level predictions.
+        # Remaining outputs = tile-level predictions.
         tile_outputs = tile_outputs[:, 1:]
 
         return tile_outputs, image_outputs
